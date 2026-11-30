@@ -195,6 +195,7 @@ const en = {
         parsingLiveOk: "Live resource parsing successfully, downloading...",
         multiAddOk: "Batch added OK, downloading...",
         initializing: "Initializing",
+        retryingSegment: "Retrying segment {index}...{count_downloaded}/{count_seg} [{attempt}/{maxRetries}]",
         failedMultipleTimes: "💢Download failed",
         noFFMPEG: "No FFMPEG, no merging.",
         merging: "Merging...[{percent}%]",

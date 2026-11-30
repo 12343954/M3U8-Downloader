@@ -74,6 +74,7 @@ let firstHide = true;
 
 let videoDatas = [];
 const taskRuntime = createTaskRuntime();
+const taskProgressWatchdogs = new Map();
 let aria2Client = null;
 let aria2Server = null;
 let proxy_agent = null;
@@ -84,6 +85,11 @@ const httpTimeout = {
     request: 30000,
     response: 60000
 };
+
+const TASK_PROGRESS_STALL_TIMEOUT = 120000;
+const TASK_PROGRESS_WATCHDOG_INTERVAL = 30000;
+const TASK_PROGRESS_MAX_AUTO_RESTARTS = 5;
+const DIRECT_MEDIA_MAX_RETRIES = 5;
 
 const referer = `https://tools.heisir.cn/M3U8Soft-Client?v=${package_self.version}`;
 const github_repo = `12343954/M3U8-Downloader`
@@ -124,9 +130,12 @@ logger.info(`pathConfigFile= ${pathConfigFile}`);
 const {
     safeUnlink,
     safeRemoveDir,
+    quarantineFile,
     getTaskDir,
+    validateMediaSegmentFile,
     downloadFileWithRetry,
-    downloadFileStreamWithRetry
+    downloadFileStreamWithRetry,
+    downloadFileInChunks
 } = createDownloadHelpers({
     logger,
     isTaskActive: taskRuntime.isActive
@@ -444,12 +453,12 @@ app.on('ready', () => {
         });
         if (videoDatas && videoDatas.length > 0) {
             videoDatas = videoDatas.map((k) => {
-                if (k.segment_total == k.segment_downloaded && k.status != taskStatus.done) {
-                    // console.log(k.segment_total, k.segment_downloaded, k.status, taskStatus.done)
+                const completedVideoPath = getCompletedVideoPath(k);
+                if ((completedVideoPath || k.segment_total == k.segment_downloaded) && k.status != taskStatus.done) {
                     // 已完成
                     k.status = taskStatus.done; // 已完成
                     k.statusText = i18n.t('task.done') // 已完成
-                    k.videopath = k.dir + '.mp4'
+                    k.videopath = completedVideoPath || k.dir + '.mp4'
                 }
                 return k;
             })
@@ -1034,13 +1043,16 @@ class QueueObject {
                         timeout: httpTimeout,
                         headers: that.headers,
                         agent: proxy_agent
-                    }, this.id, 10);
+                    }, this.id, 10, retry => {
+                        this.retry && this.retry(retry);
+                    });
                     if (result.canceled) return;
                     if (!result.ok) break;
                 }
                 if (!fs.existsSync(filpath_dl)) continue;
 
                 fs.statSync(filpath_dl).size <= 0 && safeUnlink(filpath_dl);
+                if (!fs.existsSync(filpath_dl)) continue;
 
                 if (segment.key != null && segment.key.method != null) {
                     // 标准 AES-128 解密 TS 流。
@@ -1104,6 +1116,10 @@ class QueueObject {
                             let inputData = fs.readFileSync(filpath_dl);
                             let outputData = Buffer.concat([cipher.update(inputData), cipher.final()]);
                             fs.writeFileSync(filpath, outputData);
+                            if (!isValidSegmentFile(filpath)) {
+                                if (fs.existsSync(filpath_dl)) safeUnlink(filpath_dl);
+                                continue;
+                            }
 
                             if (fs.existsSync(filpath_dl))
                                 safeUnlink(filpath_dl);
@@ -1118,6 +1134,10 @@ class QueueObject {
                     }
                 } else {
                     fs.renameSync(filpath_dl, filpath);
+                    if (!isValidSegmentFile(filpath)) {
+                        this.invalid && this.invalid();
+                        continue;
+                    }
                     break;
                 }
             }
@@ -1143,14 +1163,36 @@ function getDownloadConcurrency() {
     return Number.isFinite(value) && value > 0 ? value : 3;
 }
 
-function countExistingSegments(dir, total) {
-    let count = 0;
-    for (let i = 0; i < total; i++) {
-        const filepath = path.join(dir, `${((i + 1) + '').padStart(6, '0')}.ts`);
-        if (fs.existsSync(filepath) && fs.statSync(filepath).size > 0) count++;
+function checkSegmentFile(filepath) {
+    const result = validateMediaSegmentFile(filepath);
+    if (!result.ok && fs.existsSync(filepath)) {
+        logger.error(`Invalid media segment: ${filepath}, reason=${result.reason}`);
+        quarantineFile(filepath, result.reason);
     }
-    return count;
+    return result;
 }
+
+function isValidSegmentFile(filepath) {
+    return checkSegmentFile(filepath).ok;
+}
+
+
+function getSegmentFilePath(dir, index) {
+    return path.join(dir, `${((index + 1) + '').padStart(6, '0')}.ts`);
+}
+
+function getMissingSegmentIndexes(dir, total) {
+    const missing = [];
+    for (let i = 0; i < total; i++) {
+        if (!isValidSegmentFile(getSegmentFilePath(dir, i))) missing.push(i);
+    }
+    return missing;
+}
+
+function countExistingSegments(dir, total) {
+    return total - getMissingSegmentIndexes(dir, total).length;
+}
+
 
 async function findFileByExt(dir, ext, retries = 20, interval = 500) {
     for (let i = 0; i < retries; i++) {
@@ -1181,6 +1223,19 @@ function saveVideoData(video) {
     } else {
         videoDatas.splice(0, 0, video);
     }
+}
+
+function notifyTaskEnd(video) {
+    saveVideoData(video);
+    mainWindow && mainWindow.webContents.send('task-notify-end', video);
+}
+
+function getCompletedVideoPath(video) {
+    const candidates = [
+        video && video.videopath,
+        video && video.dir ? video.dir + '.mp4' : ''
+    ].filter(Boolean);
+    return candidates.find(filePath => fs.existsSync(filePath)) || '';
 }
 
 async function startDownloadMediaFile(object) {
@@ -1223,11 +1278,13 @@ async function startDownloadMediaFile(object) {
         saveDBdisk();
     }
 
-    const result = await downloadFileStreamWithRetry(mediaUrl, tmpPath, {
+    const downloadOptions = {
         timeout: httpTimeout,
         headers: object.headers,
         agent: proxy_agent
-    }, id, 10, progress => {
+    };
+    let lastMediaProgressUpdate = 0;
+    const updateMediaProgress = progress => {
         const total = progress.total || 0;
         const transferred = progress.transferred || 0;
         const percent = total > 0 ? Math.min(100, Math.floor((transferred / total) * 100)) : 0;
@@ -1237,8 +1294,27 @@ async function startDownloadMediaFile(object) {
         video.statusText = total > 0
             ? i18n.t('task.downloading', { count_downloaded: fileLengthFormat(transferred, 1), count_seg: fileLengthFormat(total, 1), percent: `${percent}%` })
             : i18n.t('task.downloading', { count_downloaded: fileLengthFormat(transferred, 1), count_seg: '--', percent: percentFormat(0, 1) });
+        const now = Date.now();
+        if (now - lastMediaProgressUpdate >= 200 || (total > 0 && transferred >= total)) {
+            lastMediaProgressUpdate = now;
+            mainWindow && mainWindow.webContents.send('task-notify-update', video);
+        }
+    };
+    const updateMediaRetry = retry => {
+        video.status = taskStatus.downloading;
+        video.statusText = i18n.t('task.retryingSegment', {
+            index: 1,
+            count_downloaded: fileLengthFormat(video.segment_downloaded || 0, 1),
+            count_seg: video.segment_total > 1 ? fileLengthFormat(video.segment_total, 1) : '--',
+            attempt: retry.attempt,
+            maxRetries: retry.maxRetries
+        });
         mainWindow && mainWindow.webContents.send('task-notify-update', video);
-    });
+    };
+    let result = await downloadFileInChunks(mediaUrl, tmpPath, downloadOptions, id, DIRECT_MEDIA_MAX_RETRIES, updateMediaProgress, updateMediaRetry);
+    if (result.rangeUnsupported && !result.canceled) {
+        result = await downloadFileStreamWithRetry(mediaUrl, tmpPath, downloadOptions, id, DIRECT_MEDIA_MAX_RETRIES, updateMediaProgress, updateMediaRetry);
+    }
 
     if (result.canceled) {
         taskRuntime.stop(id);
@@ -1273,8 +1349,7 @@ async function startDownloadMediaFile(object) {
         video.statusText = i18n.t('task.downloadFaild');
     }
     taskRuntime.stop(id);
-    saveVideoData(video);
-    mainWindow && mainWindow.webContents.send('task-notify-end', video);
+            notifyTaskEnd(video);
     saveDBdisk();
 }
 
@@ -1382,7 +1457,25 @@ async function startDownload(object, iidx) {
         saveDBdisk()
     }
 
-    for (let iSeg = 0; iSeg < segments.length; iSeg++) {
+    const completedSegments = new Set();
+    let repairRounds = 0;
+    const maxRepairRounds = 3;
+    startTaskProgressWatchdog(video, () => completedSegments.size, () => startDownload(video));
+
+    function updateRetryProgress(segmentIndex, retry) {
+        video.segment_downloaded = completedSegments.size;
+        video.status = taskStatus.downloading;
+        video.statusText = i18n.t('task.retryingSegment', {
+            index: segmentIndex + 1,
+            count_downloaded: video.segment_downloaded,
+            count_seg,
+            attempt: retry && retry.attempt ? retry.attempt : 1,
+            maxRetries: retry && retry.maxRetries ? retry.maxRetries : 3
+        });
+        mainWindow && mainWindow.webContents.send('task-notify-update', video);
+    }
+
+    function enqueueSegment(iSeg) {
         let qo = new QueueObject();
         qo.dir = dir;
         qo.idx = iSeg;
@@ -1393,11 +1486,12 @@ async function startDownload(object, iidx) {
         qo.myKeyIV = myKeyIV;
         qo.segment = segments[iSeg];
         qo.then = function () {
-            count_downloaded = count_downloaded + 1
+            completedSegments.add(iSeg);
+            count_downloaded = completedSegments.size
             video.segment_downloaded = count_downloaded;
             video.status = taskStatus.downloading;
             video.statusText = i18n.t('task.downloading', {
-                count_downloaded, // 下载中
+                count_downloaded,
                 count_seg,
                 percent: percentFormat(count_downloaded, count_seg)
             });
@@ -1405,23 +1499,51 @@ async function startDownload(object, iidx) {
                 mainWindow.webContents.send('task-notify-update', video);
             }
         };
+        qo.retry = function (retry) {
+            updateRetryProgress(iSeg, retry);
+        };
+        qo.invalid = function () {
+            if (completedSegments.delete(iSeg)) {
+                count_downloaded = completedSegments.size;
+            }
+            updateRetryProgress(iSeg, { attempt: 1, maxRetries: maxRepairRounds });
+        };
         qo.catch = function () {
-            taskRuntime.stop(id);
-            video.success = false;
-
+            completedSegments.delete(iSeg);
             logger.info(`URL:${video.url} | ${this.segment.uri} download failed`);
-            video.status = taskStatus.failedMultipleTimes
-            video.statusText = i18n.t('task.failedMultipleTimes')
-            mainWindow.webContents.send('task-notify-end', video);
-
-            saveDBdisk()
         }
         tsQueues.push(qo);
     }
+
+    for (let iSeg = 0; iSeg < segments.length; iSeg++) {
+        enqueueSegment(iSeg);
+    }
     tsQueues.drain(async () => {
         if (!video.success) return;
-        video.segment_downloaded = countExistingSegments(dir, video.segment_total);
-        if (video.segment_downloaded != video.segment_total) return;
+        const missingSegments = getMissingSegmentIndexes(dir, video.segment_total);
+        video.segment_downloaded = video.segment_total - missingSegments.length;
+        count_downloaded = video.segment_downloaded;
+        if (missingSegments.length) {
+            if (!taskRuntime.isActive(id)) return;
+            repairRounds++;
+            if (repairRounds <= maxRepairRounds) {
+                logger.info(`URL:${video.url} missing segments after queue drain: ${missingSegments.map(i => i + 1).join(',')}, repairRound=${repairRounds}/${maxRepairRounds}`);
+                missingSegments.forEach(iSeg => {
+                    completedSegments.delete(iSeg);
+                    updateRetryProgress(iSeg, { attempt: repairRounds, maxRetries: maxRepairRounds });
+                    enqueueSegment(iSeg);
+                });
+                return;
+            }
+            taskRuntime.stop(id);
+            stopTaskProgressWatchdog(id);
+            video.success = false;
+            video.status = taskStatus.failedMultipleTimes;
+            video.statusText = i18n.t('task.failedMultipleTimes');
+            notifyTaskEnd(video);
+            saveDBdisk(video);
+            return;
+        }
 
         logger.info(`Download vidoe ok! ${id}`);
 
@@ -1436,7 +1558,7 @@ async function startDownload(object, iidx) {
         if (!fileSegments.length) {
             video.status = taskStatus.downloadFaild;
             video.statusText = i18n.t('task.downloadFaild'); // 下载失败，请检查链接有效性
-            mainWindow.webContents.send('task-notify-end', video);
+            notifyTaskEnd(video);
             logger.error(`[${url}] download failed, please check URL validity`);
             return;
         }
@@ -1458,7 +1580,7 @@ async function startDownload(object, iidx) {
                     video.videopath = "";
                     video.status = taskStatus.mergeFaild;
                     video.statusText = i18n.t('task.mergeFaild') // 合并出错，请尝试手动合并
-                    mainWindow.webContents.send('task-notify-end', video);
+            notifyTaskEnd(video);
 
                     saveDBdisk()
                 })
@@ -1512,7 +1634,7 @@ async function startDownload(object, iidx) {
                                         video.statusText = i18n.t('task.done') // 已完成
 
                                         video.webContents = i18n.t('task.done')
-                                        mainWindow.webContents.send('task-notify-end', video);
+            notifyTaskEnd(video);
 
                                         saveDBdisk();
                                         await sleep(200);
@@ -1525,9 +1647,9 @@ async function startDownload(object, iidx) {
                                 video.videopath = outPathMP4;
                                 video.status = taskStatus.mergeFaild;
                                 video.statusText = i18n.t('task.mergeFaild')
-                                mainWindow.webContents.send('task-notify-end', video);
+            notifyTaskEnd(video);
                                 logger.error(`audio m4a not found, dir=${video.dir}`);
-                                saveDBdisk();
+                                saveDBdisk(video);
                             }
                         }
                         else {
@@ -1549,7 +1671,7 @@ async function startDownload(object, iidx) {
                             video.statusText = i18n.t('task.done') // 已完成
 
                             video.webContents = i18n.t('task.done')
-                            mainWindow.webContents.send('task-notify-end', video);
+            notifyTaskEnd(video);
 
                             saveDBdisk();
                             await sleep(200);
@@ -1567,7 +1689,7 @@ async function startDownload(object, iidx) {
                 let percent = Number.parseInt((i + 1) * 100 / fileSegments.length);
                 video.status = taskStatus.merging; // 合并中
                 video.statusText = i18n.t('task.merging', { percent }) // 合并进度
-                mainWindow.webContents.send('task-notify-end', video);
+            notifyTaskEnd(video);
                 let filePath = fileSegments[i];
                 if (fs.existsSync(filePath)) await pushFileToReadable(ffmpegInputStream, filePath);
                 while (ffmpegInputStream._readableState.length > 0) {
@@ -1582,8 +1704,7 @@ async function startDownload(object, iidx) {
                 video.statusText += '\u3000\u3000\u3000\u3000';
                 await sleep(100);
                 video.statusText += await getVideoSize(video.videopath);
-
-                mainWindow.webContents.send('task-notify-end', video);
+            notifyTaskEnd(video);
                 // console.log(`video.statusText = ${video.statusText}`)
                 saveDBdisk();
             }, 1000);
@@ -1594,7 +1715,7 @@ async function startDownload(object, iidx) {
             video.videopath = outPathMP4;
             video.status = taskStatus.noFFMPEG;
             video.statusText = i18n.t('task.noFFMPEG') // 已完成，未发现本地 FFMPEG，不进行合成
-            mainWindow.webContents.send('task-notify-end', video);
+            notifyTaskEnd(video);
         }
     });
 }
@@ -1953,6 +2074,9 @@ async function startDownloadLive(object) {
                                 safeUnlink(filpath_dl);
                             }
                         }
+                        if (fs.existsSync(filpath) && !isValidSegmentFile(filpath)) {
+                            continue;
+                        }
                         if (fs.existsSync(filpath)) {
                             segmentSet.add(segment.uri);
                             if (ffmpegObj == null) {
@@ -1976,7 +2100,7 @@ async function startDownloadLive(object) {
                                             video.videopath = outPathMP4;
                                             video.status = taskStatus.done;
                                             video.statusText = i18n.t('task.done'); // 已完成
-                                            mainWindow.webContents.send('task-notify-end', video);
+            notifyTaskEnd(video);
 
                                             saveDBdisk()
                                         })
@@ -2029,7 +2153,7 @@ async function startDownloadLive(object) {
         video.videopath = '';
         video.status = taskStatus.downloadButFaild; // 已完成，下载失败
         video.statusText = i18n.t('task.downloadButFaild'); // 已完成，下载失败
-        mainWindow.webContents.send('task-notify-end', video);
+            notifyTaskEnd(video);
         return;
     }
 }
@@ -2207,6 +2331,66 @@ ipcMain.on('player-window-drag-move', function (event, point) {
 ipcMain.on('player-window-drag-end', function () {
     playerWindowDrag = null;
 });
+
+function stopTaskProgressWatchdog(id) {
+    const watchdog = taskProgressWatchdogs.get(id);
+    if (!watchdog) return;
+    clearInterval(watchdog.timer);
+    taskProgressWatchdogs.delete(id);
+}
+
+function startTaskProgressWatchdog(video, getProgress, restartTask) {
+    stopTaskProgressWatchdog(video.id);
+    const state = {
+        lastProgress: getProgress(),
+        lastChangedAt: Date.now(),
+        restarts: 0,
+        restarting: false,
+        timer: null
+    };
+
+    state.timer = setInterval(() => {
+        if (!taskRuntime.isActive(video.id)) return;
+        if ([taskStatus.done, taskStatus.downloadFaild, taskStatus.mergeFaild, taskStatus.failedMultipleTimes].includes(video.status)) {
+            stopTaskProgressWatchdog(video.id);
+            return;
+        }
+
+        const currentProgress = getProgress();
+        if (currentProgress !== state.lastProgress) {
+            state.lastProgress = currentProgress;
+            state.lastChangedAt = Date.now();
+            state.restarting = false;
+            return;
+        }
+
+        const idleMs = Date.now() - state.lastChangedAt;
+        if (idleMs < TASK_PROGRESS_STALL_TIMEOUT || state.restarting) return;
+
+        state.restarts++;
+        if (state.restarts > TASK_PROGRESS_MAX_AUTO_RESTARTS) {
+            logger.error(`Task progress watchdog exceeded restart limit, id=${video.id}, progress=${currentProgress}`);
+            stopTaskProgressWatchdog(video.id);
+            return;
+        }
+
+        state.restarting = true;
+        logger.error(`Task progress stalled, auto pause/resume, id=${video.id}, progress=${currentProgress}, restart=${state.restarts}/${TASK_PROGRESS_MAX_AUTO_RESTARTS}`);
+        taskRuntime.stop(video.id);
+        setTimeout(() => {
+            if ([taskStatus.done, taskStatus.downloadFaild, taskStatus.mergeFaild, taskStatus.failedMultipleTimes].includes(video.status)) {
+                stopTaskProgressWatchdog(video.id);
+                return;
+            }
+            restartTask();
+            state.lastProgress = getProgress();
+            state.lastChangedAt = Date.now();
+            state.restarting = false;
+        }, 1000);
+    }, TASK_PROGRESS_WATCHDOG_INTERVAL);
+
+    taskProgressWatchdogs.set(video.id, state);
+}
 
 function toggleTaskRunning(arg) {
     let id = Number.parseInt(arg);
@@ -2465,8 +2649,7 @@ ipcMain.on('start-merge-ts', async function (event, task) {
                         } catch (error) {
                             logger.error(error)
                         }
-
-                        mainWindow.webContents.send('task-notify-end', video);
+            notifyTaskEnd(video);
                         // console.log(`change statusText: ${JSON.stringify(video)}`)
 
                         saveDBdisk()
@@ -2570,7 +2753,10 @@ ipcMain.on(`auto-manualMerge`, function (event, dir) {
     })
 })
 
-function saveDBdisk() {
+function saveDBdisk(video) {
     // console.log('-------------------- save db --------------------')
+    if (video && video.id != null) {
+        saveVideoData(video);
+    }
     fs.writeFileSync(pathVideoDB, JSON.stringify(videoDatas));
 }

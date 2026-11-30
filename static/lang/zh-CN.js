@@ -197,6 +197,7 @@ const zhCN = {
         parsingLiveOk: "直播资源解析成功，开始下载...",
         multiAddOk: "批量添加成功，开始下载...",
         initializing: "初始化...",
+        retryingSegment: "重新下载片段 {index}...{count_downloaded}/{count_seg} [第 {attempt}/{maxRetries} 次]",
         failedMultipleTimes: "💢多次尝试，下载片段失败",
         noFFMPEG: "未发现本地FFMPEG，不能合成视频",
         merging: "合并中...[{percent}%]",

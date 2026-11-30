@@ -40,6 +40,7 @@
         "downloadLiveStreaming": "下载直播中...[{count_downloaded}]",
         "downloadButFaild": "⛔已完成，下载失败",
         "checkM3U8url": "解析 M3U8 资源中...",
-        "saveFolderNoExist": "🚥\"存储目录\" 无效，请重设"
+        "saveFolderNoExist": "🚥\"存储目录\" 无效，请重设",
+        "retryingSegment": "重新下载片段 {index}...{count_downloaded}/{count_seg} [第 {attempt}/{maxRetries} 次]"
     }
 }

@@ -40,6 +40,7 @@
         "downloadLiveStreaming": "Live Stream...[{count_downloaded}]",
         "downloadButFaild": "⛔Done, but faild",
         "checkM3U8url": "Checking M3U8 resources...",
-        "saveFolderNoExist": "🚥\"Save Folder\" not found, please reset"
+        "saveFolderNoExist": "🚥\"Save Folder\" not found, please reset",
+        "retryingSegment": "Retrying segment {index}...{count_downloaded}/{count_seg} [{attempt}/{maxRetries}]"
     }
 }
